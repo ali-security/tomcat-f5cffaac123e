@@ -2700,6 +2700,205 @@ public class TestAsyncContextImpl extends TomcatBaseTest {
     }
 
 
+    /*
+     * The request URI includes dot segments that return to the context path.
+     * The remainder of the URI must still be used for the dispatch. The servlet
+     * should see exactly the same path info before and after the dispatch.
+     */
+    @Test
+    public void testAsyncDispatchDotSegmentsAfterContextPath() throws Exception {
+        doTestAsyncDispatchPath("/test/../test/semicolon/foo", "/foo|/foo");
+    }
+
+
+    @Test
+    public void testAsyncDispatchDotSegmentsAfterContextPathRepeated() throws Exception {
+        doTestAsyncDispatchPath("/test/../test/../test/semicolon/foo", "/foo|/foo");
+    }
+
+
+    /*
+     * The dot segments that climb out of the context follow other segments
+     * rather than immediately following the context path.
+     */
+    @Test
+    public void testAsyncDispatchDotSegmentsLaterClimbOutOfContext() throws Exception {
+        doTestAsyncDispatchPath("/test/a/b/c/../../../../test/semicolon/foo", "/foo|/foo");
+    }
+
+
+    @Test
+    public void testAsyncDispatchEncodedDotSegmentsAfterContextPath() throws Exception {
+        doTestAsyncDispatchPath("/test/%2e%2e/test/semicolon/foo", "/foo|/foo");
+    }
+
+
+    /*
+     * A failed dispatch must not change the state of the request. The
+     * application must be able to recover from the failure. In particular, the
+     * async attributes that record the original request must not have been set
+     * by the failed attempt.
+     */
+    @Test
+    public void testAsyncDispatchFailureLeavesRequestUnchanged() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        Context context = tomcat.addContext("/test", null);
+
+        Wrapper w = Tomcat.addServlet(context, "recover", new AsyncDispatchFailureServlet());
+        w.setAsyncSupported(true);
+        context.addServletMappingDecoded("/recover", "recover");
+        tomcat.start();
+
+        ByteChunk responseBody = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/test/recover", responseBody, null);
+
+        Assert.assertEquals(200, rc);
+        // Failed with UnsupportedOperationException, no async attribute set,
+        // then the recovery dispatch worked
+        Assert.assertEquals("UOE|null|dispatched", responseBody.toString());
+    }
+
+
+    private static class AsyncDispatchFailureServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+            if (req.getDispatcherType() == DispatcherType.ASYNC) {
+                resp.setContentType("text/plain");
+                resp.getWriter().print(req.getAttribute("result") + "|dispatched");
+                return;
+            }
+
+            AsyncContext ac = req.startAsync();
+            String result;
+            try {
+                // Escapes the context so there is no dispatcher
+                ac.dispatch("/../outside");
+                result = "dispatched?";
+            } catch (UnsupportedOperationException e) {
+                result = "UOE";
+            }
+            // The async attributes (set when a dispatch is made) must not have
+            // been set by the failed attempt
+            result = result + "|" + req.getAttribute(AsyncContext.ASYNC_REQUEST_URI);
+            req.setAttribute("result", result);
+            // Recover from the failure
+            ac.dispatch();
+        }
+    }
+
+
+    /*
+     * The connector decodes encoded solidus (UDecoder.ALLOW_ENCODED_SLASH is
+     * set by setUp() for this test class) so, when the context path is removed
+     * from the request URI, an encoded solidus may be the first character of
+     * the path that is used for the dispatch. The servlet must see exactly the
+     * same path info before and after the dispatch.
+     */
+    private static final String[][] ENCODED_SOLIDUS_CASES = {
+            { "/test%2fsemicolon%2ffoo", "/foo|/foo" },
+            { "/test/../test%2fsemicolon/foo", "/foo|/foo" },
+            { "/test%2f..%2ftest%2fsemicolon%2ffoo", "/foo|/foo" },
+            { "/test/../test%2fx/../semicolon/foo", "/foo|/foo" },
+            // Only one level of decoding
+            { "/test%2fsemicolon%2ffoo%252fbar", "/foo%2fbar|/foo%2fbar" } };
+
+
+    @Test
+    public void testAsyncDispatchEncodedSolidusDecode() throws Exception {
+        doTestAsyncDispatchPaths(ENCODED_SOLIDUS_CASES, true, 200);
+    }
+
+
+    /*
+     * The path used for the dispatch is decoded before the dispatch so it no
+     * longer starts with an encoded solidus.
+     */
+    @Test
+    public void testAsyncDispatchEncodedSolidusDecodeDispatchersNotUsingEncodedPaths() throws Exception {
+        doTestAsyncDispatchPaths(ENCODED_SOLIDUS_CASES, false, 200);
+    }
+
+
+    /*
+     * Path parameters are removed before the request URI is decoded so an
+     * encoded solidus or reverse solidus within one is not a separator. The
+     * path used for the dispatch is the path that follows the path parameters.
+     */
+    @Test
+    public void testAsyncDispatchEncodedSeparatorInPathParameter() throws Exception {
+        doTestAsyncDispatchPaths(new String[][] { { "/test;v=%2fignored/semicolon/foo", "/foo|/foo" },
+                { "/test;v=%5cignored/semicolon/foo", "/foo|/foo" } }, true, 200);
+    }
+
+
+    private void doTestAsyncDispatchPaths(String[][] cases, boolean dispatchersUseEncodedPaths, int expectedStatus)
+            throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        Context context = tomcat.addContext("/test", null);
+        context.setDispatchersUseEncodedPaths(dispatchersUseEncodedPaths);
+
+        Wrapper w = Tomcat.addServlet(context, "semicolon", new AsyncDispatchPathInfoServlet());
+        w.setAsyncSupported(true);
+        context.addServletMappingDecoded("/semicolon/*", "semicolon");
+        tomcat.start();
+
+        for (String[] testCase : cases) {
+            ByteChunk responseBody = new ByteChunk();
+            int rc = getUrl("http://localhost:" + getPort() + testCase[0], responseBody, null);
+
+            Assert.assertEquals(testCase[0], expectedStatus, rc);
+            if (expectedStatus == 200) {
+                Assert.assertEquals(testCase[0], testCase[1], responseBody.toString());
+            }
+        }
+    }
+
+
+    private void doTestAsyncDispatchPath(String path, String expected) throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        Context context = tomcat.addContext("/test", null);
+
+        Wrapper w = Tomcat.addServlet(context, "semicolon", new AsyncDispatchPathInfoServlet());
+        w.setAsyncSupported(true);
+        context.addServletMappingDecoded("/semicolon/*", "semicolon");
+        tomcat.start();
+
+        ByteChunk responseBody = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + path, responseBody, null);
+
+        Assert.assertEquals(200, rc);
+        Assert.assertEquals(expected, responseBody.toString());
+    }
+
+
+    /*
+     * Records the path info of the original request, dispatches the request
+     * back to itself using AsyncContext.dispatch() and then writes the
+     * original path info and the path info seen after the dispatch.
+     */
+    private static class AsyncDispatchPathInfoServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        private static final String ORIGINAL_PATH_INFO = "originalPathInfo";
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+            if (req.getDispatcherType() == DispatcherType.ASYNC) {
+                resp.setContentType("text/plain");
+                resp.getWriter().print(req.getAttribute(ORIGINAL_PATH_INFO) + "|" + req.getPathInfo());
+                return;
+            }
+            req.setAttribute(ORIGINAL_PATH_INFO, req.getPathInfo());
+            AsyncContext ac = req.startAsync();
+            ac.dispatch();
+        }
+    }
+
+
     @Test
     public void testAsyncIoEnd00() throws Exception {
         doTestAsyncIoEnd(false, false);
