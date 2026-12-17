@@ -16,8 +16,14 @@
  */
 package org.apache.catalina.servlets;
 
+import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -73,6 +79,23 @@ public class TestCGIServlet extends TomcatBaseTest {
             "echo \"" + CGI_MARKER + "\"" + "\n" +
             "echo \"SCRIPT_NAME=[$SCRIPT_NAME]\"" + "\n" +
             "echo \"PATH_INFO=[$PATH_INFO]\"" + "\n";
+
+    private static final String ECHO_SCRIPT_FILE = "echo.sh";
+
+    /* Copies the script's standard input (the request body) to the response. */
+    private static final String ECHO_SCRIPT =
+            "#!/bin/sh" + "\n" +
+            "echo \"Content-Type: text/plain\"" + "\n" +
+            "echo \"\"" + "\n" +
+            "echo \"" + CGI_MARKER + "\"" + "\n" +
+            "cat" + "\n";
+
+    /*
+     * How long a client waits for the response of a script that reads its
+     * standard input. If the CGI servlet does not close the script's standard
+     * input, the script never completes and neither does the request.
+     */
+    private static final int STDIN_READ_TIMEOUT_MS = 10000;
 
     private File tempDocBase;
     private File cgiDir;
@@ -236,6 +259,143 @@ public class TestCGIServlet extends TomcatBaseTest {
     }
 
 
+    /*
+     * A request body sent with chunked encoding has no content length. The CGI
+     * servlet used to pass the request body to the script only when the content
+     * length was known so the body was never written and the standard input of
+     * the script was never closed. A script reading its standard input then
+     * waited forever, tying up both the script process and the request
+     * processing thread.
+     */
+    @Test
+    public void testChunkedPostBodyIsPassedToScript() throws Exception {
+        createScript(cgiDir, ECHO_SCRIPT_FILE, ECHO_SCRIPT);
+
+        startCgiServlet();
+
+        String requestBody = "chunked-request-body";
+        ByteChunk responseBody = new ByteChunk();
+        int rc = request("POST", requestBody.getBytes(StandardCharsets.ISO_8859_1), true,
+                responseBody);
+
+        String body = toString(responseBody);
+        Assert.assertEquals(body, 200, rc);
+        Assert.assertTrue(body, body.contains(CGI_MARKER));
+        Assert.assertTrue(body, body.contains(requestBody));
+    }
+
+
+    /*
+     * A POST request with an empty body has a content length of zero which the
+     * CGI servlet passes to the script as an empty CONTENT_LENGTH. The standard
+     * input of the script must still be closed.
+     */
+    @Test
+    public void testEmptyPostBodyDoesNotBlockScript() throws Exception {
+        createScript(cgiDir, ECHO_SCRIPT_FILE, ECHO_SCRIPT);
+
+        startCgiServlet();
+
+        ByteChunk responseBody = new ByteChunk();
+        int rc = request("POST", new byte[0], false, responseBody);
+
+        String body = toString(responseBody);
+        Assert.assertEquals(body, 200, rc);
+        Assert.assertTrue(body, body.contains(CGI_MARKER));
+    }
+
+
+    /*
+     * A GET request has no request body. The standard input of the script must
+     * still be closed so a script that reads it does not wait forever.
+     */
+    @Test
+    public void testGetDoesNotBlockScriptReadingStdin() throws Exception {
+        createScript(cgiDir, ECHO_SCRIPT_FILE, ECHO_SCRIPT);
+
+        startCgiServlet();
+
+        ByteChunk responseBody = new ByteChunk();
+        int rc = request("GET", null, false, responseBody);
+
+        String body = toString(responseBody);
+        Assert.assertEquals(body, 200, rc);
+        Assert.assertTrue(body, body.contains(CGI_MARKER));
+    }
+
+
+    /*
+     * A request body with a known content length must still be passed to the
+     * script.
+     */
+    @Test
+    public void testFixedLengthPostBodyIsPassedToScript() throws Exception {
+        createScript(cgiDir, ECHO_SCRIPT_FILE, ECHO_SCRIPT);
+
+        startCgiServlet();
+
+        String requestBody = "fixed-length-request-body";
+        ByteChunk responseBody = new ByteChunk();
+        int rc = request("POST", requestBody.getBytes(StandardCharsets.ISO_8859_1), false,
+                responseBody);
+
+        String body = toString(responseBody);
+        Assert.assertEquals(body, 200, rc);
+        Assert.assertTrue(body, body.contains(CGI_MARKER));
+        Assert.assertTrue(body, body.contains(requestBody));
+    }
+
+
+    /*
+     * Sends a request to the echo script, failing the test rather than waiting
+     * indefinitely if the script does not complete.
+     */
+    private int request(String method, byte[] requestBody, boolean chunked, ByteChunk out)
+            throws IOException {
+        URL url = new URL("http://localhost:" + getPort() + "/cgi-bin/" + ECHO_SCRIPT_FILE);
+        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+        connection.setUseCaches(false);
+        connection.setConnectTimeout(STDIN_READ_TIMEOUT_MS);
+        connection.setReadTimeout(STDIN_READ_TIMEOUT_MS);
+        connection.setRequestMethod(method);
+        if (requestBody != null) {
+            connection.setDoOutput(true);
+            if (chunked) {
+                connection.setChunkedStreamingMode(1024);
+            } else {
+                connection.setFixedLengthStreamingMode(requestBody.length);
+            }
+        }
+        try {
+            connection.connect();
+            if (requestBody != null) {
+                try (OutputStream os = connection.getOutputStream()) {
+                    os.write(requestBody);
+                }
+            }
+            int rc = connection.getResponseCode();
+            InputStream is = rc < 400 ? connection.getInputStream() : connection.getErrorStream();
+            if (is != null) {
+                try (InputStream bis = new BufferedInputStream(is)) {
+                    byte[] buf = new byte[2048];
+                    int rd;
+                    while ((rd = bis.read(buf)) > 0) {
+                        out.append(buf, 0, rd);
+                    }
+                }
+            }
+            return rc;
+        } catch (SocketTimeoutException ste) {
+            Assert.fail("No response to the " + method + " request within [" +
+                    STDIN_READ_TIMEOUT_MS + "] ms. The standard input of the CGI " +
+                    "script was not closed so the script never completed.");
+            return -1;
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+
     private Context startCgiServlet() throws Exception {
         Tomcat tomcat = getTomcatInstance();
         Context ctxt = tomcat.addContext("", tempDocBase.getAbsolutePath());
@@ -260,8 +420,13 @@ public class TestCGIServlet extends TomcatBaseTest {
 
 
     private static void createScript(File dir, String name) throws IOException {
+        createScript(dir, name, SCRIPT);
+    }
+
+
+    private static void createScript(File dir, String name, String content) throws IOException {
         File script = new File(dir, name);
-        Files.write(script.toPath(), SCRIPT.getBytes(StandardCharsets.ISO_8859_1));
+        Files.write(script.toPath(), content.getBytes(StandardCharsets.ISO_8859_1));
         Assert.assertTrue(script.isFile());
     }
 
